@@ -1,7 +1,13 @@
-// Sandbox entrypoint (program/v1, Node 22, standard library only).
-// Copies PREDICTED.json from the repository root (/bot) to /output/PREDICTED.json.
-// Live trading runs on the entrant's own machine via node/bot.mjs; this sandbox
-// runs with no network and env_secrets: false.
+// Meridian Momentum — predicted-crypto-01 hand-in entrypoint.
+//
+// The strategy itself is long-only across BTC, ETH and SOL: it follows
+// hourly momentum read from Kraken's public feed, sizes each position
+// down when realized volatility rises, and places tagged mf1 orders on
+// a five-minute cadence from the live bot in node/bot.mjs.
+//
+// This sandbox file does none of that trading. It only hands in the
+// declaration: PREDICTED.json is copied from the repository root (/bot)
+// to /output/PREDICTED.json, with no network and no secrets involved.
 import { copyFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 const BOT_DIR = process.env.MAKEFUN_BOT_DIR ?? '/bot';
