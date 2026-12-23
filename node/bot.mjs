@@ -32,6 +32,22 @@ const MAX_STEP_FRAC = 0.005;
 const BAND_USD = 100;
 const MIN_ORDER_USD = 75;
 const DRAWDOWN_BRAKE = 0.015;
+const VOL_REFERENCE = 0.008; // calm hourly volatility the per-symbol cap assumes
+const VOL_CAP_FLOOR = 0.4; // never squeeze a cap below 40% of its calm size
+
+/**
+ * Per-symbol position cap that tightens as hourly volatility climbs.
+ * At or below the reference volatility the full cap applies; above it the
+ * cap shrinks in inverse proportion (twice as volatile, half the room),
+ * stopping at the floor so a noisy print cannot zero a position outright.
+ * A missing or nonsensical volatility reading is treated cautiously and
+ * earns only 60% of the cap rather than the benefit of the doubt.
+ */
+export function volatilityCap(vol) {
+  if (!Number.isFinite(vol) || vol <= 0) return MAX_SYMBOL_FRAC * 0.6;
+  const scale = Math.min(1, Math.max(VOL_CAP_FLOOR, VOL_REFERENCE / vol));
+  return MAX_SYMBOL_FRAC * scale;
+}
 
 function requiredEnv(name) {
   const v = process.env[name]?.trim();
@@ -104,7 +120,11 @@ export function targetWeights(snap) {
   // Scale total exposure by breadth: full 5% only when at least two symbols pass.
   const passing = SYMBOLS.filter((s) => scores[s] > 0).length;
   const total = MAX_TOTAL_FRAC * (passing >= 2 ? 1 : 0.5);
-  for (const sym of SYMBOLS) weights[sym] = Math.min(MAX_SYMBOL_FRAC, (total * scores[sym]) / totalScore);
+  for (const sym of SYMBOLS) {
+    // The flat per-symbol ceiling gives way to the volatility-aware cap,
+    // so the wildest symbol in the basket also gets the least room.
+    weights[sym] = Math.min(volatilityCap(snap[sym]?.vol), (total * scores[sym]) / totalScore);
+  }
   return weights;
 }
 
