@@ -49,6 +49,90 @@ export function volatilityCap(vol) {
   return MAX_SYMBOL_FRAC * scale;
 }
 
+/**
+ * Final safety clamp for a weight vector, applied after strategy sizing.
+ * Long-only by construction: negative or non-finite weights become zero,
+ * each symbol is held to its per-symbol ceiling, and if the basket still
+ * sums above the total exposure cap every leg is scaled down together so
+ * relative momentum tilts survive while aggregate risk does not grow.
+ */
+export function clampWeightVector(weights) {
+  const cleaned = {};
+  let total = 0;
+  for (const sym of SYMBOLS) {
+    const raw = Number(weights?.[sym]);
+    const bounded = Number.isFinite(raw) ? Math.min(MAX_SYMBOL_FRAC, Math.max(0, raw)) : 0;
+    cleaned[sym] = bounded;
+    total += bounded;
+  }
+  if (total > MAX_TOTAL_FRAC && total > 0) {
+    const shrink = MAX_TOTAL_FRAC / total;
+    for (const sym of SYMBOLS) cleaned[sym] *= shrink;
+  }
+  return cleaned;
+}
+
+/**
+ * Plausibility screen for one market snapshot entry. A corrupted ticker
+ * (zero/NaN price, absurd hourly volatility, or a return print far beyond
+ * anything BTC/ETH/SOL does in a day) must never trigger a fresh buy.
+ * Sells that reduce an existing position are deliberately not gated here.
+ */
+export function priceLooksSane(m) {
+  if (!m || typeof m !== 'object') return false;
+  if (!Number.isFinite(m.price) || m.price <= 0) return false;
+  if (!Number.isFinite(m.vol) || m.vol < 0 || m.vol > 0.25) return false;
+  if (!Number.isFinite(m.ret24) || Math.abs(m.ret24) > 0.6) return false;
+  if (!Number.isFinite(m.ret6) || Math.abs(m.ret6) > 0.45) return false;
+  return true;
+}
+
+/**
+ * Builds the race order tag, validating its parts first so a malformed
+ * commit id or sequence can never leak into an untagged/untraceable order.
+ * The wire format itself is unchanged: mf1.<commit8>.<seq>.
+ */
+export function buildOrderTag(commit8, seq) {
+  if (!/^[0-9a-f]{8}$/.test(String(commit8))) throw new Error('order tag needs an 8-hex commit id');
+  if (!Number.isSafeInteger(seq) || seq <= 0) throw new Error('order tag needs a positive sequence');
+  return `mf1.${commit8}.${seq}`;
+}
+
+/**
+ * Caps one rebalancing step: never overshoot the target on a buy, never
+ * sell more dollars than are held (long-only, no accidental short), and
+ * never move more than the per-step fraction of equity in one poll.
+ */
+export function capStepUsd(delta, equity, heldUsd, targetUsd) {
+  if (![delta, equity, heldUsd, targetUsd].every(Number.isFinite)) return 0;
+  if (equity <= 0) return 0;
+  const stepCap = MAX_STEP_FRAC * equity;
+  let capped = Math.max(-stepCap, Math.min(stepCap, delta));
+  if (capped > 0) capped = Math.min(capped, Math.max(0, targetUsd - heldUsd));
+  if (capped < 0) capped = Math.max(capped, -Math.max(0, heldUsd));
+  return capped;
+}
+
+/**
+ * Bounded retry with exponential backoff for idempotent reads only.
+ * Callers must not wrap order placement in this: a timed-out POST may
+ * already have landed, and re-sending it would double the trade.
+ */
+export async function withRetry(fn, { attempts = 3, baseMs = 400 } = {}) {
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastError = err;
+      if (attempt === attempts) break;
+      const waitMs = baseMs * 2 ** (attempt - 1) + attempt * 37;
+      await new Promise((resolveWait) => setTimeout(resolveWait, waitMs));
+    }
+  }
+  throw lastError;
+}
+
 function requiredEnv(name) {
   const v = process.env[name]?.trim();
   if (!v) throw new Error(`Missing required environment variable: ${name}`);
@@ -136,8 +220,8 @@ function saveState(path, state) { writeFileSync(path, JSON.stringify(state, null
 
 async function step(ctx) {
   const [account, posList, snap] = await Promise.all([
-    apiJson(ctx.baseUrl, ctx.apiKey, '/v1/account'),
-    apiJson(ctx.baseUrl, ctx.apiKey, '/v1/positions'),
+    withRetry(() => apiJson(ctx.baseUrl, ctx.apiKey, '/v1/account')),
+    withRetry(() => apiJson(ctx.baseUrl, ctx.apiKey, '/v1/positions')),
     marketSnapshot(),
   ]);
   const equity = Number(account.equity ?? account.cash ?? 0);
@@ -148,7 +232,9 @@ async function step(ctx) {
     console.log(`[${new Date().toISOString()}] drawdown brake tripped at equity=${equity.toFixed(2)} peak=${ctx.state.peakEquity.toFixed(2)}; flattening`);
   }
   const positions = new Map((posList.items ?? []).map((p) => [String(p.symbol), Number(p.qty ?? 0)]));
-  const weights = ctx.state.braked ? Object.fromEntries(SYMBOLS.map((s) => [s, 0])) : targetWeights(snap);
+  const weights = clampWeightVector(
+    ctx.state.braked ? Object.fromEntries(SYMBOLS.map((s) => [s, 0])) : targetWeights(snap),
+  );
   console.log(`[${new Date().toISOString()}] equity=${equity.toFixed(2)} weights=${JSON.stringify(Object.fromEntries(Object.entries(weights).map(([k, v]) => [k, +v.toFixed(4)])))} prices=${SYMBOLS.map((s) => `${s}:${snap[s]?.price ?? '?'}`).join(' ')}`);
 
   for (const sym of SYMBOLS) {
@@ -159,10 +245,14 @@ async function step(ctx) {
     const targetUsd = weights[sym] * equity;
     let delta = targetUsd - heldUsd;
     if (Math.abs(delta) < BAND_USD) continue;
-    delta = Math.max(-MAX_STEP_FRAC * equity, Math.min(MAX_STEP_FRAC * equity, delta));
+    delta = capStepUsd(delta, equity, heldUsd, targetUsd);
+    if (delta > 0 && !priceLooksSane(m)) {
+      console.log(`[${new Date().toISOString()}] skip buy ${sym}: snapshot failed sanity screen`);
+      continue;
+    }
     if (Math.abs(delta) < MIN_ORDER_USD) continue;
     ctx.state.seq += 1;
-    const clientOrderId = `mf1.${ctx.commit8}.${ctx.state.seq}`;
+    const clientOrderId = buildOrderTag(ctx.commit8, ctx.state.seq);
     saveState(ctx.stateFile, ctx.state);
     const order = delta > 0
       ? { client_order_id: clientOrderId, symbol: sym, asset_class: ASSET_CLASS, side: 'buy', type: 'market', notional: delta.toFixed(2), time_in_force: TIME_IN_FORCE }
