@@ -1,87 +1,96 @@
-// Meridian Momentum — predicted-crypto-01 hand-in entrypoint.
-//
-// The strategy itself is long-only across BTC, ETH and SOL: it follows
-// hourly momentum read from Kraken's public feed, sizes each position
-// down when realized volatility rises, and places tagged mf1 orders on
-// a five-minute cadence from the live bot in node/bot.mjs.
-//
-// This sandbox file does none of that trading. It only hands in the
-// declaration: PREDICTED.json is copied from the repository root (/bot)
-// to /output/PREDICTED.json, with no network and no secrets involved.
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
-const BOT_DIR = process.env.MAKEFUN_BOT_DIR ?? '/bot';
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-/** Upper bound for a sane race manifest; anything larger is not ours. */
-const MAX_MANIFEST_BYTES = 65_536;
+// Meridian Momentum — sandbox hand-in for predicted-crypto-race-01.
+// Live trading lives in node/bot.mjs: a cautious long-only momentum bot
+// over BTC, ETH and SOL that reads Kraken hourly momentum, shrinks each
+// position cap as realized volatility rises, and sends mf1-tagged orders
+// to predicted.gg about every five minutes. Nothing trades in here.
+// The sandbox contract is narrower: take the agent-binding receipt
+// PREDICTED.json from the repository mount, prove it is a plausible JSON
+// object, and drop an identical copy into the output mount. No network,
+// no credentials — just a verified file hand-off.
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join as joinPath } from 'node:path';
 
-/** Small FNV-1a fingerprint so logs can prove which manifest was shipped. */
-function manifestFingerprint(text: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i += 1) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
+// Mount points are overridable so the same file can be exercised locally
+// against a scratch directory instead of the real /bot and /output.
+const settings = {
+  sourceDir: process.env.MAKEFUN_BOT_DIR ?? '/bot',
+  outputDir: process.env.MAKEFUN_OUTPUT_DIR ?? '/output',
+  manifestName: 'PREDICTED.json',
+  // A bind receipt is a small JSON document. Anything beyond this ceiling
+  // is some other file that wandered into the mount, not our manifest.
+  largestPlausibleBytes: 64 * 1024,
+  smallestPlausibleBytes: 2, // at minimum "{}"
+} as const;
+type ManifestDigest = { byteCount: number; checksum: string; sortedKeys: string[] };
+// Cheap non-cryptographic checksum (djb2 xor variant) over the raw text.
+// Its only job is to let the log line — and the source-vs-copy comparison
+// below — identify exactly which manifest bytes were handed in.
+function checksumOf(text: string): string {
+  let acc = 5381;
+  for (let index = 0; index < text.length; index += 1) {
+    acc = ((acc * 33) ^ text.charCodeAt(index)) >>> 0;
   }
-  return hash.toString(16).padStart(8, '0');
+  return acc.toString(16).padStart(8, '0');
 }
-
-interface ManifestReport {
-  bytes: number;
-  fingerprint: string;
-  topLevelKeys: string[];
+function fail(reason: string): never {
+  throw new Error(reason);
 }
-
-/**
- * Validates a PREDICTED.json candidate before it is trusted or shipped:
- * it must exist, be a regular file of plausible size, parse as JSON, and
- * hold a plain object (not an array or scalar) at the top level. Throws
- * with a specific reason instead of letting a corrupt manifest through.
- */
-function inspectManifest(path: string): ManifestReport {
-  if (!existsSync(path)) throw new Error(`manifest missing at ${path}`);
-  const info = statSync(path);
-  if (!info.isFile()) throw new Error(`manifest at ${path} is not a regular file`);
-  if (info.size < 2 || info.size > MAX_MANIFEST_BYTES) {
-    throw new Error(`manifest at ${path} has implausible size ${info.size} bytes`);
+// Read one manifest candidate and describe it, refusing anything that is
+// missing, not a regular file, implausibly sized, unparseable, or not a
+// plain JSON object. Each refusal names the specific defect so a failed
+// hand-in is diagnosable from the sandbox log alone.
+function describeManifest(candidatePath: string): ManifestDigest {
+  if (!existsSync(candidatePath)) fail(`no manifest found at ${candidatePath}`);
+  const stat = statSync(candidatePath);
+  if (!stat.isFile()) fail(`${candidatePath} exists but is not a regular file`);
+  if (stat.size < settings.smallestPlausibleBytes || stat.size > settings.largestPlausibleBytes) {
+    fail(`${candidatePath} is ${stat.size} bytes, outside the plausible manifest range`);
   }
-  const text = readFileSync(path, 'utf8');
-  let parsed: unknown;
+  const rawText = readFileSync(candidatePath, 'utf8');
+  let decoded: unknown;
   try {
-    parsed = JSON.parse(text);
+    decoded = JSON.parse(rawText);
   } catch {
-    throw new Error(`manifest at ${path} is not valid JSON`);
+    fail(`${candidatePath} does not parse as JSON`);
   }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`manifest at ${path} must contain a JSON object`);
+  if (decoded === null || typeof decoded !== 'object' || Array.isArray(decoded)) {
+    fail(`${candidatePath} must hold a JSON object at the top level`);
   }
   return {
-    bytes: info.size,
-    fingerprint: manifestFingerprint(text),
-    topLevelKeys: Object.keys(parsed as Record<string, unknown>).sort(),
+    byteCount: stat.size,
+    checksum: checksumOf(rawText),
+    sortedKeys: Object.keys(decoded as Record<string, unknown>).sort(),
   };
 }
-
-/** Source and shipped copy must agree byte-for-byte in size/fingerprint. */
-function assertManifestCopied(source: ManifestReport, shipped: ManifestReport): void {
-  if (source.bytes !== shipped.bytes || source.fingerprint !== shipped.fingerprint) {
-    throw new Error(
-      `manifest copy mismatch: source ${source.fingerprint}/${source.bytes}B ` +
-        `vs shipped ${shipped.fingerprint}/${shipped.bytes}B`,
+// The shipped copy must describe itself exactly as the source did.
+function requireIdentical(source: ManifestDigest, shipped: ManifestDigest): void {
+  if (source.byteCount !== shipped.byteCount || source.checksum !== shipped.checksum) {
+    fail(
+      `copied manifest diverged: source ${source.checksum}/${source.byteCount}B, ` +
+        `output ${shipped.checksum}/${shipped.byteCount}B`,
     );
   }
 }
-
-mkdirSync(OUTPUT_DIR, { recursive: true });
+function handInManifest(): ManifestDigest {
+  const sourcePath = joinPath(settings.sourceDir, settings.manifestName);
+  const outputPath = joinPath(settings.outputDir, settings.manifestName);
+  // Validate before copying, so a corrupt receipt fails here rather than
+  // being faithfully reproduced into the output mount.
+  const sourceDigest = describeManifest(sourcePath);
+  mkdirSync(settings.outputDir, { recursive: true });
+  writeFileSync(outputPath, readFileSync(sourcePath));
+  const shippedDigest = describeManifest(outputPath);
+  requireIdentical(sourceDigest, shippedDigest);
+  return shippedDigest;
+}
 try {
-  const sourceReport = inspectManifest(join(BOT_DIR, 'PREDICTED.json'));
-  copyFileSync(join(BOT_DIR, 'PREDICTED.json'), join(OUTPUT_DIR, 'PREDICTED.json'));
-  const shippedReport = inspectManifest(join(OUTPUT_DIR, 'PREDICTED.json'));
-  assertManifestCopied(sourceReport, shippedReport);
+  const shipped = handInManifest();
   console.log(
-    `PREDICTED.json shipped: ${shippedReport.bytes}B ` +
-      `fingerprint=${shippedReport.fingerprint} keys=${shippedReport.topLevelKeys.join(',')}`,
+    `${settings.manifestName} handed in: ${shipped.byteCount}B ` +
+      `checksum=${shipped.checksum} keys=${shipped.sortedKeys.join(',')}`,
   );
-} catch (err) {
-  console.error(`PREDICTED.json could not be copied from ${BOT_DIR}: ${(err as Error).message}`);
+} catch (error) {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(`could not hand in ${settings.manifestName} from ${settings.sourceDir}: ${message}`);
   process.exit(1);
 }
